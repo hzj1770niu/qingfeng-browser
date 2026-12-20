@@ -140,24 +140,26 @@ public class MainActivity extends Activity {
         }
         Ui.applyInsets(root);
 
-        // 点一下地址栏就把已填好的网址全选，按一次删除即可清空后重新输入
-        urlBar.setOnClickListener(v -> selectAllUrl());
+        // 点一下地址栏：唤起输入法并把已填好的网址全选，按一次删除即可清空重输
+        urlBar.setOnClickListener(v -> focusUrlBar());
         urlBar.setOnFocusChangeListener((v, hasFocus) -> {
             if (hasFocus) {
-                ui.postDelayed(this::selectAllUrl, 150);
+                showIme();
+                ui.postDelayed(this::selectAllUrl, 120);
+            }
+        });
+        // 选区变化事件不播报，避免输入法弹出前先念一句“已选择”
+        urlBar.setAccessibilityDelegate(new View.AccessibilityDelegate() {
+            @Override
+            public void sendAccessibilityEvent(View host, int eventType) {
+                if (eventType == android.view.accessibility.AccessibilityEvent.TYPE_VIEW_TEXT_SELECTION_CHANGED) {
+                    return;
+                }
+                super.sendAccessibilityEvent(host, eventType);
             }
         });
 
         goBtn.setOnClickListener(v -> navigateFromBar());
-
-        // 点一下地址栏即全选，按删除键直接清空
-        urlBar.setOnClickListener(v -> urlBar.selectAll());
-        urlBar.setOnFocusChangeListener((v, hasFocus) -> {
-            if (hasFocus) {
-                urlBar.postDelayed(urlBar::selectAll, 60);
-            }
-        });
-        urlBar.setTextIsSelectable(true);
         urlBar.setOnEditorActionListener((v, actionId, event) -> {
             boolean enter = event != null && event.getKeyCode() == KeyEvent.KEYCODE_ENTER
                     && event.getAction() == KeyEvent.ACTION_DOWN;
@@ -1154,6 +1156,22 @@ public class MainActivity extends Activity {
     }
 
     // ---------------- 地址栏 ----------------
+
+    private void focusUrlBar() {
+        urlBar.requestFocus();
+        showIme();
+        urlBar.postDelayed(this::selectAllUrl, 180);
+    }
+
+    private void showIme() {
+        try {
+            InputMethodManager imm = (InputMethodManager) getSystemService(INPUT_METHOD_SERVICE);
+            if (imm != null) {
+                imm.showSoftInput(urlBar, InputMethodManager.SHOW_IMPLICIT);
+            }
+        } catch (Throwable ignored) {
+        }
+    }
 
     private void selectAllUrl() {
         try {
