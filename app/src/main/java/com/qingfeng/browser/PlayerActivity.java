@@ -66,7 +66,6 @@ public class PlayerActivity extends Activity {
     private Button speedBtn;
     private Button trackBtn;
     private Button hideBtn;
-    private Button restoreBtn;
     private Button closeBtn;
     private TextView titleText;
     private TextView timeNow;
@@ -86,6 +85,9 @@ public class PlayerActivity extends Activity {
     private boolean uiHidden = false;
     private boolean firstReady = true;
     private GestureDetector gestureDetector;
+    private android.media.session.MediaSession session;
+    private int errorRetries = 0;
+    private boolean inPip = false;
 
     @Override
     protected void onCreate(Bundle savedInstanceState) {
@@ -103,7 +105,6 @@ public class PlayerActivity extends Activity {
         speedBtn = findViewById(R.id.speedBtn);
         trackBtn = findViewById(R.id.trackBtn);
         hideBtn = findViewById(R.id.hideBtn);
-        restoreBtn = findViewById(R.id.restoreBtn);
         closeBtn = findViewById(R.id.closeBtn);
         titleText = findViewById(R.id.titleText);
         timeNow = findViewById(R.id.timeNow);
@@ -136,6 +137,8 @@ public class PlayerActivity extends Activity {
         playerView.setKeepScreenOn(true);
         buildPlayer();
 
+        setupMediaSession();
+        applyPiPParams();
         setupGesture();
         bindButtons();
         startTick();
@@ -166,8 +169,8 @@ public class PlayerActivity extends Activity {
         DefaultHttpDataSource.Factory http = new DefaultHttpDataSource.Factory()
                 .setUserAgent(MainActivity.UA_MOBILE)
                 .setAllowCrossProtocolRedirects(true)
-                .setConnectTimeoutMs(15000)
-                .setReadTimeoutMs(20000);
+                .setConnectTimeoutMs(20000)
+                .setReadTimeoutMs(45000);
 
         HashMap<String, String> headers = new HashMap<>();
         if (referer != null && MediaUtil.isHttp(referer)) {
@@ -219,6 +222,7 @@ public class PlayerActivity extends Activity {
                     announce("正在缓冲");
                 } else if (state == Player.STATE_READY && firstReady) {
                     firstReady = false;
+                    errorRetries = 0;
                     announce("视频已就绪，开始播放");
                     handler.postDelayed(PlayerActivity.this::autoFullscreen, 350);
                 } else if (state == Player.STATE_ENDED) {
@@ -228,11 +232,13 @@ public class PlayerActivity extends Activity {
                 }
                 updateTimes();
                 updatePlayButton();
+                updateSessionState();
             }
 
             @Override
             public void onIsPlayingChanged(boolean isPlaying) {
                 updatePlayButton();
+                updateSessionState();
                 if (isPlaying && firstReady) {
                     handler.postDelayed(PlayerActivity.this::autoFullscreen, 300);
                 }
@@ -343,9 +349,6 @@ public class PlayerActivity extends Activity {
         trackBtn.setOnClickListener(v -> showTracksDialog());
 
         hideBtn.setOnClickListener(v -> setUiHidden(true));
-        if (restoreBtn != null) {
-            restoreBtn.setVisibility(View.GONE);
-        }
 
         closeBtn.setOnClickListener(v -> finish());
     }
@@ -354,8 +357,7 @@ public class PlayerActivity extends Activity {
         uiHidden = hidden;
         topPanel.setVisibility(hidden ? View.GONE : View.VISIBLE);
         bottomPanel.setVisibility(hidden ? View.GONE : View.VISIBLE);
-        restoreBtn.setVisibility(hidden ? View.VISIBLE : View.GONE);
-        announce(hidden ? "已隐藏控制界面，点右上角显示界面可恢复" : "控制界面已显示");
+        announce(hidden ? "控件已隐藏，按返回键或全面屏手势可恢复" : "控件已恢复");
     }
 
     private void updatePlayButton() {
@@ -474,6 +476,37 @@ public class PlayerActivity extends Activity {
     }
 
     private void showError(PlaybackException error) {
+        if (errorRetries < 3) {
+            errorRetries++;
+            final long pos = player != null ? Math.max(0, player.getCurrentPosition()) : 0;
+            announce("播放中断，正在重试");
+            handler.postDelayed(() -> {
+                if (player == null) {
+                    return;
+                }
+                try {
+                    player.prepare();
+                    if (pos > 0) {
+                        player.seekTo(pos);
+                    }
+                    player.play();
+                } catch (Throwable ignored) {
+                }
+            }, 1500);
+            return;
+        }
+        if (inPip || !hasWindowFocusActive()) {
+            handler.postDelayed(() -> {
+                if (player != null && !isFinishing()) {
+                    try {
+                        player.prepare();
+                        player.play();
+                    } catch (Throwable ignored) {
+                    }
+                }
+            }, 3000);
+            return;
+        }
         String msg = error.getMessage();
         if (msg == null) {
             msg = "错误代码 " + error.getErrorCodeName();
@@ -510,6 +543,13 @@ public class PlayerActivity extends Activity {
         finish();
     }
 
+    private boolean hasWindowFocusActive() {
+        if (Build.VERSION.SDK_INT >= 23) {
+            return hasWindowFocus();
+        }
+        return true;
+    }
+
     private void savePosition() {
         if (player == null || url == null) {
             return;
@@ -528,6 +568,75 @@ public class PlayerActivity extends Activity {
     protected void onPause() {
         super.onPause();
         savePosition();
+    }
+
+    private void setupMediaSession() {
+        try {
+            session = new android.media.session.MediaSession(this, "qingfeng-player");
+            session.setFlags(android.media.session.MediaSession.FLAG_HANDLES_MEDIA_BUTTONS
+                    | android.media.session.MediaSession.FLAG_HANDLES_TRANSPORT_CONTROLS);
+            session.setCallback(new android.media.session.MediaSession.Callback() {
+                @Override
+                public void onPlay() {
+                    runOnUiThread(() -> {
+                        if (player != null) {
+                            player.play();
+                            updatePlayButton();
+                            updateSessionState();
+                        }
+                    });
+                }
+
+                @Override
+                public void onPause() {
+                    runOnUiThread(() -> {
+                        if (player != null) {
+                            player.pause();
+                            updatePlayButton();
+                            updateSessionState();
+                        }
+                    });
+                }
+
+                @Override
+                public void onStop() {
+                    onPause();
+                }
+
+                @Override
+                public void onSeekTo(long pos) {
+                    runOnUiThread(() -> {
+                        if (player != null) {
+                            player.seekTo(pos);
+                        }
+                    });
+                }
+            });
+            session.setActive(true);
+        } catch (Throwable ignored) {
+        }
+    }
+
+    private void updateSessionState() {
+        if (session == null || player == null) {
+            return;
+        }
+        int state;
+        if (player.isPlaying()) {
+            state = android.media.session.PlaybackState.STATE_PLAYING;
+        } else if (player.getPlaybackState() == Player.STATE_BUFFERING) {
+            state = android.media.session.PlaybackState.STATE_BUFFERING;
+        } else {
+            state = android.media.session.PlaybackState.STATE_PAUSED;
+        }
+        android.media.session.PlaybackState pb = new android.media.session.PlaybackState.Builder()
+                .setActions(android.media.session.PlaybackState.ACTION_PLAY
+                        | android.media.session.PlaybackState.ACTION_PAUSE
+                        | android.media.session.PlaybackState.ACTION_PLAY_PAUSE
+                        | android.media.session.PlaybackState.ACTION_SEEK_TO)
+                .setState(state, player.getCurrentPosition(), 1f)
+                .build();
+        session.setPlaybackState(pb);
     }
 
     private void setupGesture() {
@@ -581,18 +690,53 @@ public class PlayerActivity extends Activity {
         enterPiP();
     }
 
-    private void enterPiP() {
-        if (Build.VERSION.SDK_INT < 26 || player == null) {
+    private void applyPiPParams() {
+        if (Build.VERSION.SDK_INT < 26) {
             return;
         }
         try {
-            PictureInPictureParams.Builder b = new PictureInPictureParams.Builder();
-            b.setAspectRatio(new Rational(16, 9));
-            if (Build.VERSION.SDK_INT >= 31) {
-                b.setAutoEnterEnabled(true);
-            }
-            enterPictureInPictureMode(b.build());
+            setPictureInPictureParams(pipParams());
         } catch (Throwable ignored) {
+        }
+    }
+
+    private PictureInPictureParams pipParams() {
+        PictureInPictureParams.Builder b = new PictureInPictureParams.Builder();
+        b.setAspectRatio(new Rational(16, 9));
+        if (Build.VERSION.SDK_INT >= 31) {
+            b.setAutoEnterEnabled(player != null);
+        }
+        return b.build();
+    }
+
+    private void enterPiP() {
+        if (Build.VERSION.SDK_INT < 26 || player == null || isFinishing()) {
+            return;
+        }
+        try {
+            enterPictureInPictureMode(pipParams());
+        } catch (Throwable ignored) {
+        }
+    }
+
+    @Override
+    public void onPictureInPictureModeChanged(boolean isInPictureInPictureMode,
+                                              android.content.res.Configuration newConfig) {
+        super.onPictureInPictureModeChanged(isInPictureInPictureMode, newConfig);
+        inPip = isInPictureInPictureMode;
+        if (isInPictureInPictureMode) {
+            topPanel.setVisibility(View.GONE);
+            bottomPanel.setVisibility(View.GONE);
+            if (player != null && !player.isPlaying()) {
+                player.play();
+            }
+        } else {
+            if (!uiHidden) {
+                topPanel.setVisibility(View.VISIBLE);
+                bottomPanel.setVisibility(View.VISIBLE);
+            }
+            updatePlayButton();
+            updateSessionState();
         }
     }
 
@@ -601,6 +745,11 @@ public class PlayerActivity extends Activity {
         super.onDestroy();
         handler.removeCallbacks(tick);
         savePosition();
+        if (session != null) {
+            session.setActive(false);
+            session.release();
+            session = null;
+        }
         if (player != null) {
             player.release();
             player = null;
